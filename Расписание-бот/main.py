@@ -1,38 +1,46 @@
 # Импорт библиотек
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.constants import ParseMode
 import os
 from dotenv import load_dotenv
 import datetime
+import openpyxl
 
 # Загрузка переменных среды
-load_dotenv("venv.env")
+load_dotenv("info.env")
 
 # Глобальные данные
-schedule_data = {}  # {"monday": [...], "tuesday": [...], ...}
-admin_ids = set(map(int, os.getenv("ADMIN_IDS", "").split(",")))  # ADMIN_IDS=123456789,987654321
+schedule_data = {}  # {"10А": {"monday": [...], ...}, ...}
+user_data = {}      # {user_id: {"class": "10А", "state": ...}, ...}
 
-# Состояния админа
-admin_state = {}  # {user_id: {"action": "awaiting_day", "day": None}}
+# Безопасная загрузка ADMIN_IDS
+admin_ids_raw = os.getenv("ADMIN_IDS", "").strip()
+admin_ids = set(
+    int(x.strip()) for x in admin_ids_raw.split(",") if x.strip().isdigit()
+) if admin_ids_raw else set()
 
 # Дни недели
-DAYS_RU = {
-    "monday": "Понедельник",
-    "tuesday": "Вторник",
-    "wednesday": "Среда",
-    "thursday": "Четверг",
-    "friday": "Пятница",
-    "saturday": "Суббота",
-    "sunday": "Воскресенье"
+DAYS_RU_TO_EN = {
+    "Понедельник": "monday",
+    "Вторник": "tuesday",
+    "Среда": "wednesday",
+    "Четверг": "thursday",
+    "Пятница": "friday",
+    "Суббота": "saturday",
+    "Воскресенье": "sunday"
 }
 
-DAYS_EN = list(DAYS_RU.keys())
+DAYS_EN_TO_RU = {en: ru for ru, en in DAYS_RU_TO_EN.items()}
+DAYS_EN = list(DAYS_RU_TO_EN.values())
 
-# Инициализация расписания
+# Инициализация пустого расписания для примера
 def init_schedule():
     global schedule_data
     if not schedule_data:
-        schedule_data = {day: [] for day in DAYS_EN}
+        # Пример: создадим пустое расписание для 10А и 9Б
+        for cls in ["10А", "9Б"]:
+            schedule_data[cls] = {day: [] for day in DAYS_EN}
 
 init_schedule()
 
@@ -43,68 +51,175 @@ def is_admin(user_id: int) -> bool:
 # Начало работы бота
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+    user_class = user_data.get(user_id, {}).get("class", None)
+
     if is_admin(user_id):
         await update.message.reply_text(
-            "Привет, администратор! Используй:\n"
-            "/set_schedule — загрузить расписание\n"
+            "👋 Привет, администратор!\n"
+            "Команды:\n"
+            "/upload_excel — загрузить расписание из Excel\n"
+            "/set_schedule — вручную задать расписание\n"
             "/view_schedule — посмотреть расписание\n"
             "/clear_schedule — очистить всё"
         )
     else:
-        await update.message.reply_text(
-            "Привет, ученик! Используй:\n"
-            "/today — расписание на сегодня\n"
-            "/tomorrow — на завтра\n"
-            "/monday, /tuesday ... — по дням недели\n"
-            "/week — вся неделя"
-        )
+        if user_class:
+            await update.message.reply_text(
+                f"👋 Привет! Твой класс: *{user_class}*.\n"
+                "Команды:\n"
+                "/today — расписание на сегодня\n"
+                "/tomorrow — на завтра\n"
+                "/week — вся неделя\n"
+                "/setclass — сменить класс",
+                parse_mode=ParseMode.MARKDOWN
+            )
+        else:
+            await update.message.reply_text(
+                "👋 Привет! Сначала установи свой класс командой:\n"
+                "/setclass 10А"
+            )
 
-# --- АДМИН: Загрузка расписания ---
+# --- УЧЕНИК: Установка класса ---
+async def setclass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    args = context.args
+
+    if not args:
+        await update.message.reply_text("Используй: /setclass 10А")
+        return
+
+    class_name = args[0].upper().strip()
+    # Можно добавить валидацию: if class_name not in ["10А", "9Б", ...]
+
+    if user_id not in user_data:
+        user_data[user_id] = {}
+    user_data[user_id]["class"] = class_name
+
+    # Инициализируем расписание для класса, если его нет
+    if class_name not in schedule_data:
+        schedule_data[class_name] = {day: [] for day in DAYS_EN}
+
+    await update.message.reply_text(f"✅ Твой класс установлен: *{class_name}*", parse_mode=ParseMode.MARKDOWN)
+
+# --- АДМИН: Загрузка Excel ---
+async def upload_excel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    if not is_admin(user_id):
+        await update.message.reply_text("У вас нет прав администратора.")
+        return
+
+    if not update.message.document:
+        await update.message.reply_text("Прикрепите Excel-файл (.xlsx).")
+        return
+
+    file = await update.message.document.get_file()
+    file_path = f"temp_{user_id}.xlsx"
+    await file.download_to_drive(file_path)
+
+    try:
+        await parse_excel_and_update_schedule(update, context, file_path, "10А")  # пока жёстко 10А, позже можно спросить
+    except Exception as e:
+        await update.message.reply_text(f"❌ Ошибка при обработке файла: {e}")
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+# --- Парсинг Excel ---
+async def parse_excel_and_update_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE, file_path: str, class_name: str):
+    wb = openpyxl.load_workbook(file_path)
+    ws = wb.active  # первый лист
+
+    # Получаем заголовки (дни недели) из первой строки
+    headers = []
+    for col in ws.iter_cols(min_row=1, max_row=1, values_only=True):
+        for cell in col:
+            if cell and isinstance(cell, str):
+                headers.append(cell.strip())
+            else:
+                headers.append(None)
+
+    # Определяем, какие столбцы соответствуют дням
+    day_columns = {}
+    for col_idx, header in enumerate(headers):
+        if header in DAYS_RU_TO_EN:
+            day_columns[col_idx] = DAYS_RU_TO_EN[header]
+
+    if not day_columns:
+        await update.message.reply_text("❌ Не найдены дни недели в первой строке. Используйте: Понедельник, Вторник и т.д.")
+        return
+
+    # Инициализируем расписание для класса
+    if class_name not in schedule_data:
+        schedule_data[class_name] = {day: [] for day in DAYS_EN}
+
+    # Читаем предметы по дням
+    max_row = ws.max_row
+    for col_idx, day_en in day_columns.items():
+        subjects = []
+        for row in range(2, max_row + 1):  # со второй строки
+            cell_value = ws.cell(row=row, column=col_idx + 1).value
+            if cell_value and isinstance(cell_value, str):
+                subjects.append(cell_value.strip())
+            elif cell_value is not None:
+                subjects.append(str(cell_value).strip())
+        schedule_data[class_name][day_en] = subjects
+
+    await update.message.reply_text(f"✅ Расписание для класса *{class_name}* успешно загружено из Excel!", parse_mode=ParseMode.MARKDOWN)
+
+# --- АДМИН: Ручной ввод расписания ---
 async def set_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     if not is_admin(user_id):
         await update.message.reply_text("У вас нет прав администратора.")
         return
 
-    admin_state[user_id] = {"action": "awaiting_day"}
-    keyboard = [[day] for day in DAYS_RU.values()]
-    reply_markup = ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
-    await update.message.reply_text("Выберите день недели для редактирования:", reply_markup=reply_markup)
+    # Спрашиваем класс
+    await update.message.reply_text("Введите класс (например, 10А):")
+    user_data[user_id] = {"state": "awaiting_class_for_schedule"}
 
-# --- АДМИН: Обработка выбора дня ---
+# Обработчик текста для админа
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
-    if user_id not in admin_state:
-        return  # не в режиме админ-ввода
-
-    state = admin_state[user_id]
     text = update.message.text.strip()
 
-    # Этап 1: ожидание дня
-    if state["action"] == "awaiting_day":
-        # Найти английский ключ по русскому названию
-        selected_day = None
-        for en, ru in DAYS_RU.items():
-            if ru == text:
-                selected_day = en
-                break
-        if not selected_day:
-            await update.message.reply_text("Неверный день. Попробуйте снова.")
+    if user_id not in user_data or "state" not in user_data[user_id]:
+        return
+
+    state = user_data[user_id]["state"]
+
+    # Этап 1: ожидание класса
+    if state == "awaiting_class_for_schedule":
+        class_name = text.upper()
+        if class_name not in schedule_data:
+            schedule_data[class_name] = {day: [] for day in DAYS_EN}
+        user_data[user_id]["class"] = class_name
+        user_data[user_id]["state"] = "awaiting_day_for_schedule"
+
+        keyboard = [[day] for day in DAYS_RU_TO_EN.keys()]
+        reply_markup = ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
+        await update.message.reply_text(f"Выберите день для класса {class_name}:", reply_markup=reply_markup)
+
+    # Этап 2: ожидание дня
+    elif state == "awaiting_day_for_schedule":
+        if text not in DAYS_RU_TO_EN:
+            await update.message.reply_text("Неверный день. Выберите из кнопок.")
             return
 
-        state["day"] = selected_day
-        state["action"] = "awaiting_subjects"
+        day_en = DAYS_RU_TO_EN[text]
+        user_data[user_id]["day"] = day_en
+        user_data[user_id]["state"] = "awaiting_subjects_for_schedule"
         await update.message.reply_text(
-            f"Введите предметы для {DAYS_RU[selected_day]} через запятую (например: Математика, Русский, Физ-ра):"
+            f"Введите предметы для {text} через запятую (например: Математика, Русский, Физ-ра):"
         )
 
-    # Этап 2: ожидание списка предметов
-    elif state["action"] == "awaiting_subjects":
-        day = state["day"]
+    # Этап 3: ожидание предметов
+    elif state == "awaiting_subjects_for_schedule":
+        class_name = user_data[user_id]["class"]
+        day_en = user_data[user_id]["day"]
         subjects = [subj.strip() for subj in text.split(",") if subj.strip()]
-        schedule_data[day] = subjects
-        await update.message.reply_text(f"✅ Расписание для {DAYS_RU[day]} обновлено!")
-        del admin_state[user_id]  # выходим из режима
+        schedule_data[class_name][day_en] = subjects
+        await update.message.reply_text(f"✅ Расписание для {class_name} ({DAYS_EN_TO_RU[day_en]}) обновлено!")
+        del user_data[user_id]  # выходим из режима
 
 # --- АДМИН: Просмотр расписания ---
 async def view_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -113,16 +228,24 @@ async def view_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text("У вас нет прав администратора.")
         return
 
-    msg = "📅 Текущее расписание:\n\n"
-    for en_day, ru_day in DAYS_RU.items():
-        subjects = schedule_data.get(en_day, [])
-        if subjects:
-            msg += f"🔹 {ru_day}: {', '.join(subjects)}\n"
-        else:
-            msg += f"🔹 {ru_day}: —\n"
-    await update.message.reply_text(msg)
+    msg = "📅 Расписание по классам:\n\n"
+    for class_name, days in schedule_data.items():
+        msg += f"🔸 *{class_name}*:\n"
+        for en_day, ru_day in DAYS_EN_TO_RU.items():
+            subjects = days.get(en_day, [])
+            if subjects:
+                subj_str = ", ".join(subjects)
+                msg += f"   • {ru_day}: {subj_str}\n"
+            else:
+                msg += f"   • {ru_day}: —\n"
+        msg += "\n"
 
-# --- АДМИН: Очистка расписания ---
+    if len(msg) > 4000:  # Telegram message limit
+        msg = msg[:3990] + "\n...(обрезано)"
+
+    await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+
+# --- АДМИН: Очистка ---
 async def clear_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     if not is_admin(user_id):
@@ -130,70 +253,91 @@ async def clear_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     global schedule_data
-    schedule_data = {day: [] for day in DAYS_EN}
-    await update.message.reply_text("🗑️ Расписание полностью очищено.")
+    schedule_data = {}
+    init_schedule()
+    await update.message.reply_text("🗑️ Всё расписание очищено.")
 
 # --- УЧЕНИК: Расписание на сегодня ---
 async def today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send_schedule_for_day(update, context, "today")
+
+# --- УЧЕНИК: Расписание на завтра ---
+async def tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send_schedule_for_day(update, context, "tomorrow")
+
+# Вспомогательная функция
+async def send_schedule_for_day(update: Update, context: ContextTypes.DEFAULT_TYPE, when: str):
+    user_id = update.effective_user.id
+    user_class = user_data.get(user_id, {}).get("class", None)
+
+    if not user_class:
+        await update.message.reply_text("Сначала установите класс: /setclass 10А")
+        return
+
     now = datetime.datetime.now()
-    weekday = now.weekday()  # 0=Monday, 6=Sunday
+    if when == "today":
+        weekday = now.weekday()
+    else:  # tomorrow
+        weekday = (now.weekday() + 1) % 7
+
     if weekday >= len(DAYS_EN):
         await update.message.reply_text("Сегодня выходной!")
         return
 
     day_en = DAYS_EN[weekday]
-    subjects = schedule_data.get(day_en, [])
-    if subjects:
-        await update.message.reply_text(f"📅 {DAYS_RU[day_en]}:\n" + "\n".join([f"{i+1}. {subj}" for i, subj in enumerate(subjects)]))
-    else:
-        await update.message.reply_text(f"📅 {DAYS_RU[day_en]}: Уроков нет.")
+    day_ru = DAYS_EN_TO_RU[day_en]
+    subjects = schedule_data.get(user_class, {}).get(day_en, [])
 
-# --- УЧЕНИК: Расписание на завтра ---
-async def tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    now = datetime.datetime.now()
-    weekday = (now.weekday() + 1) % 7
-    day_en = DAYS_EN[weekday]
-    subjects = schedule_data.get(day_en, [])
     if subjects:
-        await update.message.reply_text(f"📅 Завтра ({DAYS_RU[day_en]}):\n" + "\n".join([f"{i+1}. {subj}" for i, subj in enumerate(subjects)]))
+        lessons = "\n".join([f"{i+1}. {subj}" for i, subj in enumerate(subjects)])
+        await update.message.reply_text(f"📅 *{day_ru} ({user_class})*:\n{lessons}", parse_mode=ParseMode.MARKDOWN)
     else:
-        await update.message.reply_text(f"📅 Завтра ({DAYS_RU[day_en]}): Уроков нет.")
+        await update.message.reply_text(f"📅 {day_ru} ({user_class}): Уроков нет.")
 
-# --- УЧЕНИК: Расписание по дням недели ---
-async def day_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    command = update.message.text.strip().lstrip('/')
-    day_en = command.lower()
-    if day_en not in DAYS_RU:
-        await update.message.reply_text("Используйте: /monday, /tuesday и т.д.")
+# --- УЧЕНИК: Расписание на неделю ---
+async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    user_class = user_data.get(user_id, {}).get("class", None)
+
+    if not user_class:
+        await update.message.reply_text("Сначала установите класс: /setclass 10А")
         return
 
-    subjects = schedule_data.get(day_en, [])
-    if subjects:
-        await update.message.reply_text(f"📅 {DAYS_RU[day_en]}:\n" + "\n".join([f"{i+1}. {subj}" for i, subj in enumerate(subjects)]))
-    else:
-        await update.message.reply_text(f"📅 {DAYS_RU[day_en]}: Уроков нет.")
-
-# --- УЧЕНИК: Всё расписание на неделю ---
-async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = "📅 Расписание на неделю:\n\n"
-    for en_day, ru_day in DAYS_RU.items():
-        subjects = schedule_data.get(en_day, [])
+    msg = f"📅 Расписание на неделю (*{user_class}*):\n\n"
+    for en_day, ru_day in DAYS_EN_TO_RU.items():
+        subjects = schedule_data.get(user_class, {}).get(en_day, [])
         if subjects:
             lessons = "\n    ".join([f"{i+1}. {subj}" for i, subj in enumerate(subjects)])
-            msg += f"🔹 {ru_day}:\n    {lessons}\n"
+            msg += f"🔹 *{ru_day}*:\n    {lessons}\n"
         else:
-            msg += f"🔹 {ru_day}: —\n"
-    await update.message.reply_text(msg)
+            msg += f"🔹 *{ru_day}*: —\n"
+        msg += "\n"
+
+    if len(msg) > 4000:
+        msg = msg[:3990] + "\n...(обрезано)"
+
+    await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+
+# --- Ученик: Узнать свой ID (удобно для админов) ---
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    await update.message.reply_text(f"Ваш ID: `{user_id}`", parse_mode=ParseMode.MARKDOWN)
 
 # Главная функция
 if __name__ == '__main__':
     TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not TOKEN:
+        raise ValueError("TELEGRAM_BOT_TOKEN не задан в venv.env")
+
     application = Application.builder().token(TOKEN).build()
 
     # Общие команды
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("setclass", setclass))
+    application.add_handler(CommandHandler("myid", myid))
 
     # Админ команды
+    application.add_handler(CommandHandler("upload_excel", upload_excel))
     application.add_handler(CommandHandler("set_schedule", set_schedule))
     application.add_handler(CommandHandler("view_schedule", view_schedule))
     application.add_handler(CommandHandler("clear_schedule", clear_schedule))
@@ -201,17 +345,14 @@ if __name__ == '__main__':
     # Ученические команды
     application.add_handler(CommandHandler("today", today))
     application.add_handler(CommandHandler("tomorrow", tomorrow))
-    application.add_handler(CommandHandler("monday", day_schedule))
-    application.add_handler(CommandHandler("tuesday", day_schedule))
-    application.add_handler(CommandHandler("wednesday", day_schedule))
-    application.add_handler(CommandHandler("thursday", day_schedule))
-    application.add_handler(CommandHandler("friday", day_schedule))
-    application.add_handler(CommandHandler("saturday", day_schedule))
-    application.add_handler(CommandHandler("sunday", day_schedule))
     application.add_handler(CommandHandler("week", week))
 
-    # Обработчик текста для админа (ввод дня и предметов)
+    # Обработчик документов (Excel)
+    application.add_handler(MessageHandler(filters.Document.FileExtension("xlsx"), upload_excel))
+
+    # Обработчик текста для админа (ввод класса, дня, предметов)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_input))
 
-    print("Бот запущен...")
+    print("✅ Бот запущен...")
+    print(f"👮 Админы: {admin_ids}")
     application.run_polling()
